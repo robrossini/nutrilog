@@ -11,14 +11,9 @@ import type { WeightSuggestion } from "../../lib/progression";
 import { localISODate } from "../../lib/training-plan";
 import type { PlanDay, PlanExercise, TrainingPlan } from "../../lib/training-plan";
 
-type SetRow = {
-  exercise_name: string;
-  exercise_order: number;
-  set_number: number;
-  weight_kg: number | null;
-  reps: number;
-  rir: number | null;
-};
+import { workoutFetch, WorkoutAuthError } from "../../lib/workout-auth";
+import { clearWorkoutDraft, hasWorkoutDraft, readWorkoutDraft, writeWorkoutDraft } from "../../lib/workout-draft";
+import type { SetRow, WorkoutDraft } from "../../lib/workout-draft";
 
 type Session = {
   id: string;
@@ -62,6 +57,10 @@ function paceLabel(distanceM: number, seconds: number) {
 export default function ExercisePage() {
   const router = useRouter();
   const [token, setToken] = useState("");
+  const [userId, setUserId] = useState("");
+  const [draftReady, setDraftReady] = useState(false);
+  const [draftStored, setDraftStored] = useState(false);
+  const [needsLogin, setNeedsLogin] = useState(false);
   const [history, setHistory] = useState<Session[]>([]);
   const [expandedSessionId, setExpandedSessionId] = useState<string | null>(null);
   const [type, setType] = useState<"strength" | "run">("strength");
@@ -80,20 +79,75 @@ export default function ExercisePage() {
   const [success, setSuccess] = useState("");
   const [performedAt, setPerformedAt] = useState(() => new Date().toISOString().slice(0, 10));
 
+  const draft: WorkoutDraft = {
+    type, title, sets, planned, suggestions, planTargets, distance, minutes, effort,
+    runTargetMinutes, notes, performedAt,
+  };
+
   useEffect(() => {
-    supabaseBrowser.auth.getSession().then(({ data }) => {
-      if (!data.session) {
-        router.replace("/login");
+    let cancelled = false;
+    supabaseBrowser.auth.getSession().then(({ data, error }) => {
+      if (cancelled) return;
+      if (error || !data.session) {
+        router.replace("/login?next=/exercise");
         return;
       }
-      setToken(data.session.access_token);
-    });
+      const session = data.session;
+      try {
+        const saved = readWorkoutDraft(window.localStorage, session.user.id);
+        if (saved) {
+          setType(saved.type);
+          setTitle(saved.title);
+          setSets(saved.sets);
+          setPlanned(saved.planned);
+          setSuggestions(saved.suggestions);
+          setPlanTargets(saved.planTargets);
+          setDistance(saved.distance);
+          setMinutes(saved.minutes);
+          setEffort(saved.effort);
+          setRunTargetMinutes(saved.runTargetMinutes);
+          setNotes(saved.notes);
+          setPerformedAt(saved.performedAt);
+        }
+      } catch {
+        // Storage can be disabled by the browser; saving still works normally.
+      }
+      setUserId(session.user.id);
+      setToken(session.access_token);
+      setDraftReady(true);
+    }).catch(() => { if (!cancelled) router.replace("/login?next=/exercise"); });
+    return () => { cancelled = true; };
   }, [router]);
 
-  async function loadHistory(bearerToken: string) {
-    const res = await fetch("/api/exercise/sessions", {
-      headers: { Authorization: "Bearer " + bearerToken },
+  // Keep the programme panel's token current as Supabase refreshes in the background.
+  useEffect(() => {
+    if (!userId) return;
+    const { data: { subscription } } = supabaseBrowser.auth.onAuthStateChange((_event, session) => {
+      if (session && session.user.id === userId) {
+        setToken(session.access_token);
+        setNeedsLogin(false);
+      } else if (session) {
+        // Never expose or submit the previous account's draft under another account.
+        window.location.reload();
+      }
     });
+    return () => subscription.unsubscribe();
+  }, [userId]);
+
+  useEffect(() => {
+    if (!draftReady || !userId) return;
+    try {
+      writeWorkoutDraft(window.localStorage, userId, draft);
+      setDraftStored(hasWorkoutDraft(draft));
+    } catch {
+      setDraftStored(false);
+    }
+  }, [draftReady, userId, type, title, sets, planned, suggestions, planTargets, distance, minutes, effort, runTargetMinutes, notes, performedAt]);
+
+  async function loadHistory(account: string) {
+    const res = await workoutFetch(supabaseBrowser.auth, account, bearerToken => fetch("/api/exercise/sessions", {
+      headers: { Authorization: "Bearer " + bearerToken },
+    }));
     if (!res.ok) throw new Error("Could not load workout history");
     const data = await res.json();
     const sessions: Session[] = data.sessions ?? [];
@@ -102,9 +156,31 @@ export default function ExercisePage() {
   }
 
   useEffect(() => {
-    if (!token) return;
-    loadHistory(token).catch(e => setError(e.message));
-  }, [token]);
+    if (!userId) return;
+    loadHistory(userId).catch(e => {
+      if (e instanceof WorkoutAuthError) setNeedsLogin(true);
+      setError(e.message);
+    });
+  }, [userId]);
+
+  async function signInAgain() {
+    // Persist once more before leaving the page, even if an effect has not run yet.
+    try {
+      writeWorkoutDraft(window.localStorage, userId, draft);
+    } catch {
+      setError("Draft storage is unavailable. Your entries are still on this page; copy them before signing in again.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const { error } = await supabaseBrowser.auth.signOut({ scope: "local" });
+      if (error) throw error;
+      router.replace("/login?next=/exercise");
+    } catch {
+      setError("Could not sign out. Your draft is kept on this device. Try again when you have a connection.");
+      setBusy(false);
+    }
+  }
 
   function useTemplate(name: string) {
     setPlanned(null);
@@ -195,7 +271,7 @@ export default function ExercisePage() {
   }
 
   async function save() {
-    if (!token || busy) return;
+    if (!userId || !draftReady || busy) return;
     if (!performedAt) { setError("Choose the workout date before saving."); return; }
     if (type === "strength" && sets.some(s => s.reps <= 0)) {
       setError("Enter the repetitions you completed for every set, or remove sets you skipped.");
@@ -220,14 +296,18 @@ export default function ExercisePage() {
         : { sets }),
     };
     try {
-      const res = await fetch("/api/exercise/sessions", {
+      // Keep the complete draft until the API confirms a successful write.
+      try { writeWorkoutDraft(window.localStorage, userId, draft); } catch { /* Keep form state. */ }
+      const res = await workoutFetch(supabaseBrowser.auth, userId, bearerToken => fetch("/api/exercise/sessions", {
         method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+        headers: { "Content-Type": "application/json", Authorization: "Bearer " + bearerToken },
         body: JSON.stringify(payload),
-      });
+      }));
       const result = await res.json();
       if (!res.ok) throw new Error(typeof result.error === "string" ? result.error : "Check the workout details and try again");
       setSuccess("Workout saved. You can see its full details below.");
+      setNeedsLogin(false);
+      try { clearWorkoutDraft(window.localStorage, userId); } catch { /* Storage unavailable. */ }
       setNotes("");
       setPlanned(null);
       setSuggestions({});
@@ -238,13 +318,17 @@ export default function ExercisePage() {
       setEffort("");
       setRunTargetMinutes(null);
       setExpandedSessionId(result.id);
-      await loadHistory(token);
+      // A failed history refresh must not be mistaken for a failed save.
+      await loadHistory(userId).catch(() => setSuccess("Workout saved. Reopen Exercise to refresh your history."));
     } catch (e) {
+      if (e instanceof WorkoutAuthError) setNeedsLogin(true);
       setError(e instanceof Error ? e.message : "Unable to save workout");
     } finally {
       setBusy(false);
     }
   }
+
+  if (!draftReady) return <main className="p-4 text-slate-900">Loading exercise…</main>;
 
   return (
     <main className="min-h-screen bg-gradient-to-br from-blue-50 via-white to-purple-50 p-4 text-slate-900 [color-scheme:light]">
@@ -260,9 +344,11 @@ export default function ExercisePage() {
           </nav>
         </header>
 
-        <ProgrammePanel token={token} history={history} onStart={startPlannedWorkout} />
+        <fieldset disabled={busy} className="min-w-0">
+          <ProgrammePanel token={token} history={history} onStart={startPlannedWorkout} />
+        </fieldset>
 
-        <div className="flex gap-2">
+        <fieldset disabled={busy} className="flex gap-2">
           {(["strength", "run"] as const).map(t => (
             <button
               key={t}
@@ -275,9 +361,9 @@ export default function ExercisePage() {
               {t === "strength" ? "Gym workout" : "Run"}
             </button>
           ))}
-        </div>
+        </fieldset>
 
-        <section id="workout-logger" className="space-y-4 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <fieldset disabled={busy} id="workout-logger" className="space-y-4 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
           <label className="block text-sm font-medium text-slate-700">
             Date
             <input type="date" value={performedAt} onChange={e => setPerformedAt(e.target.value)} className={"mt-1 block max-w-xs " + inputClass} />
@@ -398,7 +484,13 @@ export default function ExercisePage() {
             Notes
             <textarea value={notes} onChange={e => setNotes(e.target.value)} className={"mt-1 " + inputClass} rows={2} />
           </label>
+          {hasWorkoutDraft(draft) && <p className="text-xs text-slate-600">
+            {draftStored ? "Draft saved on this device until your workout is saved." : "Your draft is currently only in this page. Keep it open until you save."}
+          </p>}
           {error && <p role="alert" className="text-sm font-medium text-red-700">{error}</p>}
+          {needsLogin && <button type="button" onClick={signInAgain} className="font-semibold text-blue-700 underline">
+            Sign in again
+          </button>}
           {success && <p role="status" className="text-sm font-medium text-green-800">{success}</p>}
           <button
             type="button"
@@ -406,7 +498,7 @@ export default function ExercisePage() {
             onClick={save}
             className="w-full rounded-lg bg-blue-700 p-3 font-semibold text-white hover:bg-blue-800 disabled:cursor-not-allowed disabled:opacity-50"
           >{busy ? "Saving…" : "Save workout"}</button>
-        </section>
+        </fieldset>
 
         <section className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
           <h2 className="mb-4 text-xl font-bold text-slate-900">Recent workouts</h2>
